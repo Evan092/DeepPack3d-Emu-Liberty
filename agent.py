@@ -604,10 +604,10 @@ class Agent:
 
     @staticmethod
     def _resize_map(m, size=(32, 32)):
-        """Resize a 2D map to the neural net's expected input size."""
-        if m.shape == size:
+        """Resize a 2D map, or a stack of them along axis 0, to the neural net's expected input size."""
+        if m.shape[-2:] == size:
             return m
-        # tf.image.resize expects (H, W, C)
+        # tf.image.resize expects (H, W, C) or (N, H, W, C)
         resized = tf.image.resize(m[..., np.newaxis], size, method='bilinear')
         return resized.numpy()[..., 0]
 
@@ -629,6 +629,8 @@ class Agent:
         boundary_in = []
         imap_in = []
         placement_in = []
+        # Bin-level maps are the same for every candidate, so they are resized once per bin
+        bin_maps = {}
 
         # item, bin, rotation_placement
         for i, j, k in action_space:
@@ -636,20 +638,15 @@ class Agent:
             amap = self.env.p_map(j, (x, y, z, w, h, d))
             amap = np.where(amap == 0, h_maps[j], y + h) / H
 
-            # Actual heightmap so the model can see surface topology
-            hmap = h_maps[j] / H
-
-            # Utilization map: fill density below surface
-            umap = u_maps[j]
-
-            # Boundary map: seam-aware mask of visible top-layer edges
-            boundary = boundary_maps[j]
-
-            # Resize to 32x32 for neural net
-            amap = self._resize_map(amap)
-            hmap = self._resize_map(hmap)
-            umap = self._resize_map(umap)
-            boundary = self._resize_map(boundary)
+            if j not in bin_maps:
+                # Actual heightmap so the model can see surface topology
+                hmap = h_maps[j] / H
+                # Utilization map: fill density below surface
+                umap = u_maps[j]
+                # Boundary map: seam-aware mask of visible top-layer edges
+                boundary = boundary_maps[j]
+                bin_maps[j] = tuple(self._resize_map(m) for m in (hmap, umap, boundary))
+            hmap, umap, boundary = bin_maps[j]
 
             imap = imaps[j][np.arange(len(items)) != i]
 
@@ -664,6 +661,7 @@ class Agent:
             placement_in.append([x / W, y / H, z / D, w / W, h / H, d / D])
 
         hmap_in, amap_in, umap_in, boundary_in, imap_in = map(np.asarray, (hmap_in, amap_in, umap_in, boundary_in, imap_in))
+        amap_in = self._resize_map(amap_in)
         hmap_in = hmap_in[..., None]
         amap_in = amap_in[..., None]
         umap_in = umap_in[..., None]
@@ -698,14 +696,14 @@ class Agent:
     def _build_n_step_transitions(self, history):
         transitions = []
 
-        for start, (compact_inputs, _, _, _) in enumerate(history):
+        for start, (compact_inputs, *_) in enumerate(history):
             reward_sum = 0.0
             horizon = 0
             terminal = False
             bootstrap_state = None
 
             for offset in range(min(self.n_step, len(history) - start)):
-                _, reward, done, next_state = history[start + offset]
+                _, reward, done, next_state, _ = history[start + offset]
                 reward_sum += (self.gamma ** offset) * reward
                 horizon = offset + 1
                 bootstrap_state = next_state
@@ -718,7 +716,10 @@ class Agent:
             if not terminal and horizon == self.n_step and bootstrap_state is not None:
                 action_space = indices(bootstrap_state[-1])
                 if action_space:
-                    online_q = self.Q(bootstrap_state, net=self.q_net).reshape(-1)
+                    # The bootstrap state is the state acted on at step start + horizon, scored there by the same q_net
+                    online_q = history[start + horizon][4] if start + horizon < len(history) else None
+                    if online_q is None:
+                        online_q = self.Q(bootstrap_state, net=self.q_net).reshape(-1)
                     bootstrap_action = action_space[int(np.argmax(online_q))]
                     q_in = self.Q_inputs(bootstrap_state, bootstrap_action)
                     bootstrap_inputs = tuple(arr[0].copy() for arr in q_in)
@@ -961,7 +962,8 @@ class Agent:
                     # Store compact NN inputs instead of full states (~17KB vs ~589KB per transition)
                     q_in = self.Q_inputs(state, action)
                     compact_inputs = tuple(arr[0].copy() for arr in q_in)
-                    history.append((compact_inputs, reward, done, next_state))
+                    # select() leaves _last_q as the q_net scores of `state` on greedy steps, None when exploring
+                    history.append((compact_inputs, reward, done, next_state, self._last_q))
 
                 if visualize:
                     next_items, _, _, _, _ = next_state

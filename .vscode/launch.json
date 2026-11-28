@@ -2,26 +2,19 @@
     // Use IntelliSense to learn about possible attributes.
     // Hover to view descriptions of existing attributes.
     // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    // Order: "Batch 1" compound (3 + 4), then Ablation 1 alone, then Ablation 2 alone.
+    // Each run takes ~6 GB GPU; the new agent's replay buffer plateaus at ~8-10 GB RAM (200k cap).
+    // Baseline runs (1, 2) keep full states (1M cap) and grow ~0.25 GB/iteration, so run them alone.
     "version": "0.2.0",
     "configurations": [
-
-        {
-            "name": "Python Debugger: Current File with Arguments",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${file}",
-            "console": "integratedTerminal",
-            "args": ["rl", "5", "--train", "--data=file", "--path=./input.txt", "--unity=./PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=2", "--continue=./Reworked_rewards", "--iterations=50", "--seed=42", "--item_seed=1000", "--eval_seed=5000"],
-            "python": "/home/evan/anaconda3/envs/liberty/bin/python"
-        },
         {
             "name": "Ablation 1: Baseline (no Unity except final eval)",
             "type": "debugpy",
             "request": "launch",
             "program": "${workspaceFolder}/Baseline DeepPack3D/deeppack3d.py",
             "console": "integratedTerminal",
-            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=1", "--unity_parallel=6", "--iterations=150", "--seed=42", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/1_baseline"],
-            "python": "/home/evan/anaconda3/envs/liberty/bin/python"
+            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=1", "--unity_parallel=6", "--iterations=150", "--seed=10", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/1_baseline"],
+            "python": "/home/evan/miniconda3/envs/DP3D/bin/python"
         },
         {
             "name": "Ablation 2: Baseline + expanded candidates (no Unity except final eval)",
@@ -29,8 +22,8 @@
             "request": "launch",
             "program": "${workspaceFolder}/Baseline DeepPack3D/deeppack3d.py",
             "console": "integratedTerminal",
-            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=1", "--unity_parallel=6", "--expanded_candidates", "--iterations=150", "--seed=42", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/2_baseline_expanded"],
-            "python": "/home/evan/anaconda3/envs/liberty/bin/python"
+            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=1", "--unity_parallel=6", "--expanded_candidates", "--iterations=150", "--seed=10", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/2_baseline_expanded"],
+            "python": "/home/evan/miniconda3/envs/DP3D/bin/python"
         },
         {
             "name": "Ablation 3: New reward shaping + expanded candidates (no Unity except final eval)",
@@ -38,8 +31,9 @@
             "request": "launch",
             "program": "${workspaceFolder}/deeppack3d.py",
             "console": "integratedTerminal",
-            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=1", "--unity_parallel=6", "--expanded_candidates", "--iterations=150", "--seed=42", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/3_reward_shaping_expanded"],
-            "python": "/home/evan/anaconda3/envs/liberty/bin/python"
+            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=1", "--unity_parallel=6", "--expanded_candidates", "--iterations=150", "--seed=10", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/3_reward_shaping_expanded"],
+            "env": {"TF_FORCE_GPU_ALLOW_GROWTH": "true"},
+            "python": "/home/evan/miniconda3/envs/DP3D/bin/python"
         },
         {
             "name": "Ablation 4: New reward shaping + expanded candidates + Unity rewards",
@@ -47,8 +41,18 @@
             "request": "launch",
             "program": "${workspaceFolder}/deeppack3d.py",
             "console": "integratedTerminal",
-            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=2", "--unity_parallel=6", "--expanded_candidates", "--iterations=150", "--seed=42", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/4_reward_shaping_expanded_unity"],
-            "python": "/home/evan/anaconda3/envs/liberty/bin/python"
+            "args": ["rl", "5", "--train", "--data=file", "--path=${workspaceFolder}/input.txt", "--unity=${workspaceFolder}/PackingSim_Linux/PackingSim_Linux.x86_64", "--unity_level=2", "--unity_parallel=6", "--expanded_candidates", "--iterations=150", "--seed=10", "--item_seed=1000", "--eval_seed=1000000", "--output_dir=${workspaceFolder}/Ablation/4_reward_shaping_expanded_unity"],
+            "env": {"TF_FORCE_GPU_ALLOW_GROWTH": "true"},
+            "python": "/home/evan/miniconda3/envs/DP3D/bin/python"
+        }
+    ],
+    "compounds": [
+        {
+            "name": "Batch 1: Ablations 3 + 4",
+            "configurations": [
+                "Ablation 3: New reward shaping + expanded candidates (no Unity except final eval)",
+                "Ablation 4: New reward shaping + expanded candidates + Unity rewards"
+            ]
         }
     ]
 }

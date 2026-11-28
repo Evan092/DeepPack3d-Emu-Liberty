@@ -115,7 +115,8 @@ class Agent:
 
     @staticmethod
     def _resize_map(height_map, size=(32, 32)):
-        if height_map.shape == size:
+        """Resize a 2D map, or a stack of them along axis 0, to the network's input size."""
+        if height_map.shape[-2:] == size:
             return height_map
         resized = tf.image.resize(
             height_map[..., np.newaxis], size, method='bilinear')
@@ -145,9 +146,6 @@ class Agent:
 
             hmap = np.full(h_maps[j].shape, np.amax(amap))
 
-            amap = self._resize_map(amap)
-            hmap = self._resize_map(hmap)
-
             imap = imaps[j][np.arange(len(items)) != i]
 #             print(hmap, amap, imap)
 
@@ -156,8 +154,8 @@ class Agent:
             imap_in.append(imap)
             
         hmap_in, amap_in, imap_in = map(np.asarray, (hmap_in, amap_in, imap_in))
-        hmap_in = hmap_in[..., None]
-        amap_in = amap_in[..., None]
+        hmap_in = self._resize_map(hmap_in)[..., None]
+        amap_in = self._resize_map(amap_in)[..., None]
         const_in = np.ones(hmap_in.shape)
         
         return [const_in, hmap_in, amap_in, imap_in]
