@@ -1,4 +1,5 @@
 import os
+import time
 import concurrent.futures
 import queue
 import subprocess
@@ -13,6 +14,24 @@ from tensorflow.keras.initializers import orthogonal
 import json
 from env import *
 import collections, itertools
+
+def summarize_stability(data):
+    """Final-state stability, tilt and drift metrics from a Unity result (all None if the sim produced nothing)."""
+    steps = data.get('steps') or []
+    final = steps[-1] if steps else {}
+    boxes = final.get('box_results') or []
+    return {
+        'stability_score': data.get('final_stability_score'),
+        'tilt_stability_score': data.get('final_tilt_stability_score'),
+        'motion_stability_score': data.get('final_motion_stability_score'),
+        'num_boxes': final.get('num_boxes'),
+        'tipped_boxes': final.get('num_tipped_boxes'),
+        'wobbling_boxes': final.get('num_wobbling_boxes'),
+        'unstable_boxes': final.get('num_unstable_boxes'),
+        'mean_tilt_deg': final.get('mean_tilt_angle_degrees'),
+        'max_tilt_deg': max((b.get('tilt_angle_degrees', 0.0) for b in boxes), default=None),
+        'max_drift': max((b.get('recent_drift', 0.0) for b in boxes), default=None),
+    }
 
 class UnityEvaluator:
     """Runs Unity headless physics sim in background threads.
@@ -35,6 +54,8 @@ class UnityEvaluator:
         self._log_queue = queue.Queue()  # separate copy for external logging
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel)
         self._inflight_futures = []
+        # Per-episode stability summary and sim runtime of every successful sim, keyed by episode id
+        self.details = {}
 
     def submit(self, placements, all_buf_indices, episode_id, supporters=None):
         """Non-blocking. Launches Unity sim in a background thread.
@@ -48,6 +69,7 @@ class UnityEvaluator:
         agg_reward = 0.0
         per_step_rewards = []
         succeeded = False
+        started = time.time()
         inp = os.path.join(self.placements_dir, f'placements_ep{episode_id}.jsonl')
         out = os.path.join(self.placements_dir, f'stability_ep{episode_id}.json')
         try:
@@ -65,6 +87,7 @@ class UnityEvaluator:
                 with open(out) as f:
                     data = json.load(f)
                 agg_reward, per_step_rewards = self._parse(data, len(placements), supporters)
+                self.details[episode_id] = {**summarize_stability(data), 'unity_runtime_seconds': round(time.time() - started, 2)}
                 succeeded = True
             else:
                 stderr = proc.stderr.decode('utf-8', errors='replace')[:500]
@@ -77,37 +100,81 @@ class UnityEvaluator:
         self._result_queue.put((episode_id, per_step_rewards, all_buf_indices))
         self._log_queue.put((episode_id, agg_reward, succeeded))
 
-    def _parse(self, result, n_placements, supporters=None):
-        """Charge each box that ends the sim tipped to its own placement, and half as much to the boxes it rested on.
+    # Unity flags a box as tipped past this tilt; settled upright boxes jitter below the dead zone
+    TIP_DEGREES = 5.0
+    TILT_DEADZONE = 1.0
 
-        Unity box ids are placement indices. Returns (agg_reward for logging, per_step_rewards aligned to placements).
+    @classmethod
+    def _damage(cls, box):
+        """0 for upright, rising to 0.5 just short of tipping, 1 once tipped."""
+        if box.get('tipped'):
+            return 1.0
+        tilt = float(box.get('tilt_angle_degrees', 0.0))
+        lean = (tilt - cls.TILT_DEADZONE) / (cls.TIP_DEGREES - cls.TILT_DEADZONE)
+        return 0.5 * min(max(lean, 0.0), 1.0)
+
+    def _parse(self, result, n_placements, supporters=None):
+        """Charge each change in a box's settled damage to the placements that could have caused it.
+
+        Step k is the settled sim right after placement k. Damage to the box just placed goes to
+        that placement, plus half as much to the boxes it rests on. Damage to an older box is split
+        between the placement that triggered it and that box's own foundation. Unity box ids are
+        placement indices. Returns (agg_reward for logging, per_step_rewards aligned to placements).
         """
         agg_score = float(result.get('final_stability_score', 0.5))
         agg_reward = self.reward_scale * (agg_score - 0.8)
 
         per_step_rewards = [0.0] * n_placements
-        steps = result.get('steps', [])
-        if not steps:
-            return agg_reward, per_step_rewards
+        supporters = supporters or []
 
-        for box in steps[-1].get('box_results', []):
-            box_id = int(box.get('id', -1))
-            if not box.get('tipped') or not 0 <= box_id < n_placements:
-                continue
-            per_step_rewards[box_id] -= self.reward_scale
-            box_supporters = supporters[box_id] if supporters and box_id < len(supporters) else {}
-            for supporter, share in box_supporters.items():
-                if 0 <= supporter < n_placements:
-                    per_step_rewards[supporter] -= 0.5 * self.reward_scale * share
+        def supporters_of(box_id):
+            box_supporters = supporters[box_id] if box_id < len(supporters) else {}
+            return {s: share for s, share in box_supporters.items() if 0 <= s < n_placements}
 
+        def charge(weights, amount):
+            for placement, weight in weights.items():
+                per_step_rewards[placement] -= self.reward_scale * weight * amount
+
+        previous = {}
+        for step_index, step in enumerate(result.get('steps', [])[:n_placements]):
+            for box in step.get('box_results', []):
+                box_id = int(box.get('id', -1))
+                if not 0 <= box_id < n_placements:
+                    continue
+                damage = self._damage(box)
+                change = damage - previous.get(box_id, 0.0)
+                previous[box_id] = damage
+                if change == 0.0:
+                    continue
+
+                box_supporters = supporters_of(box_id)
+                if box_id == step_index:
+                    weights = {box_id: 1.0, **{s: 0.5 * share for s, share in box_supporters.items()}}
+                else:
+                    foundation = (
+                        {box_id: 0.5, **{s: 0.5 * share for s, share in box_supporters.items()}}
+                        if box_supporters else {box_id: 1.0}
+                    )
+                    weights = {step_index: 0.5, **{p: 0.5 * w for p, w in foundation.items()}}
+                charge(weights, change)
+
+        # A recovery can offset earlier blame but never pays a placement for stability
+        per_step_rewards = [min(0.0, r) for r in per_step_rewards]
         return agg_reward, per_step_rewards
 
     def wait_all(self, timeout=None):
         """Block until all in-flight simulations have finished.
-        Call this at the end of an iteration to ensure every submitted sim is done
-        before draining queues and logging results."""
+        Call this when every submitted sim must be done before draining queues and logging results."""
         concurrent.futures.wait(self._inflight_futures, timeout=timeout)
         self._inflight_futures.clear()
+
+    def wait_started(self, poll_seconds=0.5):
+        """Block until every submitted simulation has begun running (or finished), without waiting for them to end.
+        This keeps the queue of not-yet-started sims empty, so it can't grow without bound across iterations,
+        while the sims still running finish in the background."""
+        while any(not (f.running() or f.done()) for f in self._inflight_futures):
+            time.sleep(poll_seconds)
+        self._inflight_futures = [f for f in self._inflight_futures if not f.done()]
 
     def drain(self):
         """Collect all finished results without blocking.
@@ -254,6 +321,8 @@ class Agent:
         self.eps_decay = 0.99
 
         self.ep_history = []
+        # Per-episode runtime, item-order seed and item-order hash, aligned with ep_history
+        self.ep_meta = []
 
         self.warmup_epochs = 20
         self.warmup_lr = 1e-5
@@ -266,8 +335,8 @@ class Agent:
         self.regularization_loss_scale = 0.0
 
         self.n_step = 12  # n-step return horizon
-        # Unity penalties already arrive charged to the tipped box and the boxes under it,
-        # so spreading them back over earlier steps in time is off by default.
+        # Unity penalties already arrive charged to the placements that caused them, so spreading
+        # them back over earlier steps in time is off by default.
         self.unity_backprop_steps = 0
         self.unity_backprop_discount = 0.85
 
@@ -306,8 +375,8 @@ class Agent:
 
         r = np.random.random()
         if r < self.eps:
-            # 30% heuristic, 70% random
-            if np.random.random() < 0.3:
+            # 70% heuristic, 30% random: random play packs ~0.33 vs ~0.66-0.69 for spread/floor-first
+            if np.random.random() < 0.7:
                 heuristic = np.random.choice(
                     [bottom_left, best_area_fit, best_short_side_fit, best_long_side_fit, spread_first, floor_first],
                     p=[0.05, 0.1, 0.1, 0.1, 0.3, 0.35]  # 65% weight on spreading/floor heuristics
@@ -414,6 +483,37 @@ class Agent:
             print(f'Memory file {path} contains old-format data.  starting with fresh replay buffer')
             return
         print(f'Loaded {len(self.memory)} transitions from {path}')
+
+    def save_optimizer(self, path):
+        """Save the optimizer state (step count, learning rate and Adam moments) atomically."""
+        import tempfile
+        dir_name = os.path.dirname(path) or '.'
+        fd, tmp_path = tempfile.mkstemp(dir=dir_name, suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                np.savez(f, *[v.numpy() for v in self.q_optimizer.variables])
+            os.replace(tmp_path, path)
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+
+    def load_optimizer(self, path):
+        """Restore the optimizer state saved by save_optimizer onto the current q_net. Returns whether it was loaded.
+        The restored learning rate takes precedence over the one the schedule would give."""
+        if not os.path.exists(path):
+            return False
+        # Slot variables only exist once the optimizer is built against the model it will train
+        self.q_optimizer.build(self.q_net.trainable_variables)
+        variables = self.q_optimizer.variables
+        with np.load(path) as saved:
+            values = [saved[f'arr_{i}'] for i in range(len(saved.files))]
+        if len(values) != len(variables) or any(v.shape != tuple(var.shape) for v, var in zip(values, variables)):
+            print(f'Optimizer file {path} does not match the model.  starting with a fresh optimizer')
+            return False
+        for var, value in zip(variables, values):
+            var.assign(value)
+        print(f'Loaded optimizer state from {path}')
+        return True
 
     @staticmethod
     def _resize_map(m, size=(32, 32)):
@@ -620,8 +720,8 @@ class Agent:
         Safe to call at any time: processes whatever has finished so far.
 
         Unity evaluates an entire episode after its transitions have entered replay.
-        Penalties arrive already attributed to the placements of tipped boxes and the
-        boxes beneath them; unity_backprop_steps optionally also spreads them back in time.
+        Penalties arrive already attributed to the placements that damaged boxes and to
+        their foundations; unity_backprop_steps optionally also spreads them back in time.
         Every replay write is guarded by the episode's captured slot version, so
         overwritten slots are skipped rather than patched incorrectly.
         """
@@ -707,7 +807,7 @@ class Agent:
                 f'total adjustment {adjustments.sum():.4f}'
             )
 
-    def run(self, max_ep=1, verbose=False, train=None, unity_evaluator=None, unity_rewards=True, ep_offset=0):
+    def run(self, max_ep=1, verbose=False, train=None, unity_evaluator=None, unity_rewards=True, ep_offset=0, item_seed=None):
         if train is None:
             train = self.__train
 
@@ -721,6 +821,10 @@ class Agent:
             if verbose:
                 print(f'ep {ep}:')
 
+            episode_start = time.time()
+            episode_seed = None if item_seed is None else item_seed + ep
+            if episode_seed is not None:
+                self.env.conveyor.episode_seed = episode_seed
             state = self.env.reset()
             ep_reward = 0
             items_packed = 0
@@ -748,7 +852,9 @@ class Agent:
                 bin_index, (px, py, pz), (pw, ph, pd), _ = actions[action[0]][action[1]][action[2]]
                 # The padded py drifts 0.5 per layer; physics gets a constant one-v_pad drop instead
                 release_y = self.env.release_height(bin_index, px, pz, pw, pd)
-                actual_maps = [p.actual_height_map.copy() for p in self.env.packers] if self.visualize else None
+                # Read once per step: visualize may be toggled from the debugger mid-run
+                visualize = self.visualize
+                actual_maps = [p.actual_height_map.copy() for p in self.env.packers] if visualize else None
 
                 next_state, reward, done = self.env.step(action)
 
@@ -767,7 +873,7 @@ class Agent:
                     compact_inputs = tuple(arr[0].copy() for arr in q_in)
                     history.append((compact_inputs, reward, done, next_state))
 
-                if self.visualize:
+                if visualize:
                     next_items, _, _, _, _ = next_state
                     if not os.path.exists(f'./outputs/bin{ep}/'):
                         os.makedirs(f'./outputs/bin{ep}/', exist_ok=True)
@@ -846,6 +952,11 @@ class Agent:
                     self.memory.update_priorities(sample_indices, td_errors)
 
             self.ep_history.append(([packer.space_utilization() for packer in self.env.used_packers], self.env.used_bins, ep_reward, items_packed))
+            self.ep_meta.append({
+                'runtime_seconds': time.time() - episode_start,
+                'episode_seed': episode_seed,
+                'item_order_hash': getattr(self.env.conveyor, 'order_hash', None),
+            })
 
             yield None
 
@@ -880,13 +991,15 @@ class HeuristicAgent:
 
         return action
 
-    def run(self, max_ep=1, verbose=False):
+    def run(self, max_ep=1, verbose=False, item_seed=None):
         iters = (i for i, _ in enumerate(iter(bool, True))) if max_ep == -1 else range(max_ep)
 
         for ep in iters:
             if verbose:
                 print(f'ep {ep}:')
 
+            if item_seed is not None:
+                self.env.conveyor.episode_seed = item_seed + ep
             state = self.env.reset()
             ep_reward = 0
             items_packed = 0

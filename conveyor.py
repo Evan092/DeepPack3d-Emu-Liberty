@@ -1,3 +1,4 @@
+import hashlib
 import numpy as np
 from split_gen import *
 
@@ -38,6 +39,10 @@ class FileConveyor(ItemGenerator):
         self.box_order = box_order
 
         self.path = path
+        # Set before reset() to shuffle with a fixed per-episode seed instead of the global RNG
+        self.episode_seed = None
+        # Short hash of the current episode's full item order, to verify two runs saw the same sequence
+        self.order_hash = None
         
         self._items = None
         self._item_iter = None
@@ -77,7 +82,7 @@ class FileConveyor(ItemGenerator):
             except ValueError:
                 pass  # Not a valid pallet header.  fall back to legacy format
 
-    def _iter(self):
+    def _iter(self, seed=None):
         with open(self.path, 'r') as file:
             lines = file.readlines()
 
@@ -105,13 +110,17 @@ class FileConveyor(ItemGenerator):
 
             items.append((w, h, d))
 
-        np.random.shuffle(items)
+        if seed is None:
+            np.random.shuffle(items)
+        else:
+            np.random.default_rng(seed).shuffle(items)
+        self.order_hash = hashlib.md5(repr(items).encode()).hexdigest()[:12]
         yield from items
         
     def reset(self):
         self.buffer = []
         self._items = []
-        self._item_iter = self._iter()
+        self._item_iter = self._iter(self.episode_seed)
         return self
 
 class InputConveyor(ItemGenerator):

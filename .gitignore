@@ -163,8 +163,8 @@ input.txt
 
 *__MACOSX*
 
-$ Local only files
-.vscode/*
+# Local only files
+
 Exampleinput.txt
 *.pkl
 *.h5

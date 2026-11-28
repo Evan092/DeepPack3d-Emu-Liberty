@@ -172,16 +172,17 @@ class SpacePartitioner:
         
         (left, bottom, back), (right, top, front) = cuboid.bounding_box()
         W, H, D = self.size
-        clamp_right = int(min(right, W))
-        clamp_front = int(min(front, D))
-        left, back = int(left), int(back)
-        cover = np.maximum(self.height_map[back:clamp_front, left:clamp_right], top)
-        self.height_map[back:clamp_front, left:clamp_right] = cover
         
         (a_left, a_bottom, a_back), (a_right, a_top, a_front) = actual_cuboid.bounding_box()
         a_left, a_back = int(a_left), int(a_back)
         a_clamp_right = int(min(a_right, W))
         a_clamp_front = int(min(a_front, D))
+
+        # Only the cells under the item get its padded top. Raising its clearance margin too would let a
+        # neighbour's footprint "rest" on that empty margin; the padded splits already keep the gap clear.
+        self.height_map[a_back:a_clamp_front, a_left:a_clamp_right] = np.maximum(
+            self.height_map[a_back:a_clamp_front, a_left:a_clamp_right], top)
+        
         actual_y = np.max(self.actual_height_map[a_back:a_clamp_front, a_left:a_clamp_right])
         item_height = a_top - a_bottom
         actual_top = actual_y + item_height

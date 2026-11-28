@@ -46,7 +46,7 @@ def dead_space(a_map, rows, cols, min_dim, pad):
     return dead
 
 class MultiBinPackerEnv(Env):
-    def __init__(self, n_bins, size, k=1, max_bins=None, max_items=None, replace='all', verbose=False, prealloc_bins=0, prealloc_items=0, shuffle=False, use_rotate=True, use_skip=True, h_pad=1, v_pad=0.5, min_support=0.5):
+    def __init__(self, n_bins, size, k=1, max_bins=None, max_items=None, replace='all', verbose=False, prealloc_bins=0, prealloc_items=0, shuffle=False, use_rotate=True, use_skip=True, h_pad=1, v_pad=0.5, min_support=0.5, expanded_candidates=True):
         super().__init__(verbose)
         self.n_bins = n_bins
         self.size = size
@@ -61,6 +61,9 @@ class MultiBinPackerEnv(Env):
 
         # Minimum fraction of a box's footprint that must rest at its physical support height
         self.min_support = min_support
+
+        # True: all four corners of every free split plus placed-box corners. False: the original single near corner per free split
+        self.expanded_candidates = expanded_candidates
         
         # Scale factor for converting grid coords back to real-world units
         # Default 1.0, overridden when loading from file
@@ -289,17 +292,20 @@ class MultiBinPackerEnv(Env):
             sw, sd = split.width, split.depth
             
             # Near corners round up and far corners round down so snapping never pushes a box out of its split
-            for x in (math.ceil(sx), math.floor(sx + sw - w_pad)):
-                for z in (math.ceil(sz), math.floor(sz + sd - d_pad)):
+            x_candidates = (math.ceil(sx), math.floor(sx + sw - w_pad)) if self.expanded_candidates else (math.ceil(sx),)
+            z_candidates = (math.ceil(sz), math.floor(sz + sd - d_pad)) if self.expanded_candidates else (math.ceil(sz),)
+            for x in x_candidates:
+                for z in z_candidates:
                     # Only the physical box must be on the pallet; its clearance may hang past the edge
                     if 0 <= x and 0 <= z and x + w <= self.size[0] and z + d <= self.size[2]:
                         splits.setdefault((x, z), split)
         
-        for placed in packer.actual_splits:
-            for cx in (int(placed.x), int(placed.right)):
-                for cz in (int(placed.z), int(placed.front)):
-                    if cx + w <= self.size[0] and cz + d <= self.size[2]:
-                        splits.setdefault((cx, cz), None)
+        if self.expanded_candidates:
+            for placed in packer.actual_splits:
+                for cx in (int(placed.x), int(placed.right)):
+                    for cz in (int(placed.z), int(placed.front)):
+                        if cx + w <= self.size[0] and cz + d <= self.size[2]:
+                            splits.setdefault((cx, cz), None)
 
         xyz = []
         
@@ -385,7 +391,7 @@ class MultiBinPackerEnv(Env):
             old_a_map = packer.actual_height_map.copy()
             rest_y = float(np.max(old_a_map[z:z + d, x:x + w]))
 
-            actual_cuboid = Cuboid(x, y, z, w, h, d)
+            actual_cuboid = Cuboid(x, rest_y, z, w, h, d)
             padded_cuboid = Cuboid(x, y, z, w + self.h_pad, h + self.v_pad, d + self.h_pad)
             item_color = self._item_colors.pop(i) if i < len(self._item_colors) else None
             if not packer.add(padded_cuboid, actual_cuboid=actual_cuboid, color=item_color):
@@ -660,9 +666,6 @@ class MultiBinPackerEnv(Env):
             else:
                 layer_completion = 0.0
 
-            # Height Penalty
-            height_penalty = (rest_y / (H + 1e-9)) ** 2
-
             # === DYNAMIC SCHEDULER ===
             progress = min(self.items_in_current_bin / 50.0, 1.0)
             
@@ -678,7 +681,6 @@ class MultiBinPackerEnv(Env):
             coverageScale = 6.0 * (1.0 - progress) + 3.0 * progress
             bigBottomScale = 3.0 * (1.0 - progress) + 0.5 * progress
             layerScale = 3.0 * (1.0 - progress) + 2.0 * progress
-            heightPenaltyScale = 3.0 * (1.0 - progress) + 12.0 * progress
             packScale = 100.0
 
             # Overhang Additive Penalty
@@ -710,7 +712,8 @@ class MultiBinPackerEnv(Env):
                     support_utilization = np.mean(u_maps[j][int(z):int(z + d), int(x):int(x + w)])
                     foundation_amp = 1.0 + 0.3 * (1.0 - support_utilization)
                     
-                    overhang_scale = 3.0 * (1.0 - progress) + 6.0 * progress
+                    # A quarter of the old 3-6 scale: larger values outweighed the credit of most stacked boxes
+                    overhang_scale = 0.75 * (1.0 - progress) + 1.5 * progress
                     overhang_additive = overhang_scale * sig * asymmetry_amp * foundation_amp
 
             # State-quality terms are paid as changes in a potential, so over an episode they telescope
@@ -736,19 +739,12 @@ class MultiBinPackerEnv(Env):
             }
             penalties = {
                 'gap_penalty': gapCreationScale * gap_creation_penalty,
-                'height_penalty': heightPenaltyScale * height_penalty,
                 'overhang_penalty': overhang_additive,
             }
-            # Penalties may cut a placement's credit by at most 90%, so every legal placement is worth packing
-            credit_total = sum(credits.values())
-            penalty_total = sum(penalties.values())
-            penalty_cap = max(0.0, penalty_total - 0.9 * credit_total)
-
-            reward = credit_total - penalty_total + penalty_cap + sum(shaping.values())
+            reward = sum(credits.values()) - sum(penalties.values()) + sum(shaping.values())
 
             self._reward_breakdown = {key: round(float(value), 4) for key, value in {**shaping, **credits}.items()}
             self._reward_breakdown.update({key: round(float(-value), 4) for key, value in penalties.items()})
-            self._reward_breakdown['penalty_cap'] = round(float(penalty_cap), 4)
                     
             done = len(indices(actions)) == 0
             
