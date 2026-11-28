@@ -1,0 +1,237 @@
+import hashlib
+import numpy as np
+from split_gen import *
+
+class ItemGenerator:
+    def __init__(self, k=1):
+        assert 0 < k, f'invalid argument k={k}'
+        self.k = k
+        
+    def reset(self): 
+        raise Exception('not implemened')
+        
+    def peek(self):
+        # lookahead incoming (k) items
+        items = self._items
+        while len(items) < self.k:
+            try:
+                item = next(self._item_iter)
+            except:
+                item = None
+            items.append(item)
+        return items
+        
+    def grab(self, n=0):
+        assert 0 <= n < self.k, f'invalid argument n={n}'
+        return self.peek().pop(n)
+
+class FileConveyor(ItemGenerator):
+    SCALE_DIVISOR = 20
+    BOX_ORDERS = ('lwh', 'whd')
+
+    def __init__(self, k=1, path='./input.txt', box_order='lwh'):
+        super().__init__(k)
+
+        if box_order not in self.BOX_ORDERS:
+            raise ValueError(f'box_order must be one of {self.BOX_ORDERS}, got {box_order!r}')
+        # 'lwh': length (x), width (z), height. 'whd': width (x), height, depth (z).
+        # The pallet header is always length (x), width (z), height.
+        self.box_order = box_order
+
+        self.path = path
+        # Set before reset() to shuffle with a fixed per-episode seed instead of the global RNG
+        self.episode_seed = None
+        # Short hash of the current episode's full item order, to verify two runs saw the same sequence
+        self.order_hash = None
+        
+        self._items = None
+        self._item_iter = None
+
+        self.loaded = False
+
+        self.pallet_size = None
+        self.bin_size = None
+        self.scale = None
+        self.inv_scale = None
+        self._parse_header()
+
+    def _parse_header(self):
+        with open(self.path, 'r') as file:
+            first_line = file.readline().strip()
+            separator = file.readline()
+
+        if separator.strip():
+            return
+
+        dims = first_line.split()
+        if len(dims) != 3:
+            return
+
+        try:
+            pallet_width, pallet_depth, pallet_height = map(float, dims)
+        except ValueError:
+            return
+
+        self.pallet_size = (pallet_width, pallet_height, pallet_depth)
+        self.scale = 1.0 / self.SCALE_DIVISOR
+        self.inv_scale = self.SCALE_DIVISOR
+        self.bin_size = (
+            max(1, int(round(pallet_width * self.scale))),
+            max(1, int(round(pallet_height * self.scale))),
+            max(1, int(round(pallet_depth * self.scale))),
+        )
+        
+    def _iter(self, seed=None):
+        with open(self.path, 'r') as file:
+            lines = file.readlines()
+
+        start = 2 if self.pallet_size is not None else 0
+        items = []
+        for line in lines[start:]:
+            line = line.strip()
+            if not line:
+                continue
+
+            if self.box_order == 'lwh':
+                width, depth, height = map(float, line.split()[:3])
+            else:
+                width, height, depth = map(float, line.split()[:3])
+            if self.scale is not None:
+                width = max(1, int(round(width * self.scale)))
+                height = max(1, int(round(height * self.scale)))
+                depth = max(1, int(round(depth * self.scale)))
+            else:
+                width, height, depth = int(width), int(height), int(depth)
+            items.append((width, height, depth))
+
+        if seed is None:
+            np.random.shuffle(items)
+        else:
+            np.random.default_rng(seed).shuffle(items)
+        self.order_hash = hashlib.md5(repr(items).encode()).hexdigest()[:12]
+        yield from items
+        
+    def reset(self):
+        self.loaded = True
+        self.buffer = []
+        self._items = []
+        self._item_iter = self._iter(self.episode_seed)
+        return self
+
+class InputConveyor(ItemGenerator):
+    def __init__(self, k=1):
+        super().__init__(k)
+        
+        self._items = None
+        self._item_iter = None
+
+        self.loaded = False
+        
+    def _iter(self):
+        while True:
+            try:
+                input_str = input('item: ')
+                if input_str == '-1':
+                    break
+                w, h, d = map(int, input_str.split(' '))
+                yield (w, h, d)
+            except KeyboardInterrupt:
+                break
+            except:
+                print(f'invalid format. each line must contain [w: int] [h: int] [d: int]')
+                print(f'for example: 4 5 6')
+                continue
+        
+    def reset(self):
+        if not self.loaded:
+            self.loaded = True
+            self.buffer = []
+            self._items = []
+            self._item_iter = self._iter()
+        return self
+
+class Conveyor(ItemGenerator):
+    def __init__(self, k=1, prealloc_bins=0, prealloc_items=0, max_items=None, max_spaces=None, size=(32, 32, 32), lb=(6, 6, 6), ub=(12, 12, 12), p=0.0, p_decay=1.0, shuffle=False, assigned_items=None):
+        super().__init__(k)
+        
+        self._items = None
+        self._item_iter = None
+        
+        self.max_items = max_items
+        self.max_spaces = max_spaces
+        
+        if self.max_spaces is not None and self.prealloc_bins > self.max_spaces:
+            raise Exception('self.prealloc_bins > max_spaces')
+        
+        self.prealloc_bins = prealloc_bins
+        self.prealloc_items = prealloc_items
+        self.buffer = None
+        
+        self.assigned_items = assigned_items
+        
+        self.split_generator = lambda: nongullotine_cut(size, lb, ub, p, p_decay, shuffle=shuffle)
+        
+    def _iter(self):
+        if self.assigned_items is not None:
+            for item in (np.asarray(item) for item in self.assigned_items):
+                yield item
+            return
+        
+        n_items = 0
+        n_spaces = 0
+        
+        for split in self.buffer:
+            n_items += 1
+            if self.max_items is not None and n_items > self.max_items:
+                return
+            yield np.asarray(split.size)
+        n_spaces += self.prealloc_bins
+        
+        while True:
+            n_spaces += 1
+            if self.max_spaces is not None and n_spaces > self.max_spaces:
+                return
+                
+            splits = self.split_generator()
+            for split in splits:
+                n_items += 1
+                if self.max_items is not None and n_items > self.max_items:
+                    return
+                yield np.asarray(split.size)
+
+    def dump(self, n_items, path):
+        self.reset()
+        file = open(path, 'w')
+        for _ in range(n_items):
+            print(' '.join(map(str, self.grab())), file=file)
+        file.close()
+        
+    def reset(self):
+        self.buffer = [] # consistent rng
+        for i in range(self.prealloc_bins):
+            self.buffer.extend(self.split_generator())
+        
+        while len(self.buffer) < self.prealloc_items:
+            self.buffer.extend(self.split_generator())
+            
+        self._items = []
+        self._item_iter = self._iter()
+        return self
+    
+def rotated_sizes(item, rotate=True, remove_duplicate=True):
+    if rotate is True:
+        rotate = 'y'
+    elif rotate is False:
+        rotate = ''
+    
+    w, h, d = item
+    sizes = [(w, h, d)]
+    if 'x' in rotate:
+        sizes.extend((w, d, h) for w, h, d in sizes[:])
+    if 'y' in rotate:
+        sizes.extend((d, h, w) for w, h, d in sizes[:])
+            
+    if remove_duplicate:
+        sizes = list(set(sizes))
+        
+    return sizes

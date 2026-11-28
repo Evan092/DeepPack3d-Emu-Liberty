@@ -1,4 +1,6 @@
 import os
+import pickle
+import tempfile
 import time
 import concurrent.futures
 import queue
@@ -14,6 +16,14 @@ from tensorflow.keras.initializers import orthogonal
 import json
 from env import *
 import collections, itertools
+
+@tf.keras.utils.register_keras_serializable()
+class CompatibleDense(tf.keras.layers.Dense):
+    def __init__(self, *args, **kwargs):
+        kwargs.pop('quantization_config', None)
+        super().__init__(*args, **kwargs)
+
+MODEL_CUSTOM_OBJECTS = {'Dense': CompatibleDense, 'CompatibleDense': CompatibleDense}
 
 def summarize_stability(data):
     """Final-state stability, tilt and drift metrics from a Unity result (all None if the sim produced nothing)."""
@@ -54,8 +64,6 @@ class UnityEvaluator:
         self._log_queue = queue.Queue()  # separate copy for external logging
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel)
         self._inflight_futures = []
-        # Per-episode stability summary and sim runtime of every successful sim, keyed by episode id
-        self.details = {}
 
     def submit(self, placements, all_buf_indices, episode_id, supporters=None):
         """Non-blocking. Launches Unity sim in a background thread.
@@ -66,12 +74,23 @@ class UnityEvaluator:
         self._inflight_futures.append(fut)
 
     def _run(self, placements, all_buf_indices, episode_id, supporters=None):
-        agg_reward = 0.0
-        per_step_rewards = []
-        succeeded = False
-        started = time.time()
         inp = os.path.join(self.placements_dir, f'placements_ep{episode_id}.jsonl')
         out = os.path.join(self.placements_dir, f'stability_ep{episode_id}.json')
+        # One record per sim, shared by the replay patcher (drain) and the logger (drain_log)
+        result = {
+            'episode_id': episode_id,
+            'status': 'failed',
+            'error': None,
+            'placements_file': inp,
+            'stability_file': out,
+            'placements_count': len(placements),
+            'stability': None,
+            'runtime_seconds': None,
+            'unity_reward': 0.0,
+            'per_step_rewards': [],
+            'all_buf_indices': all_buf_indices,
+        }
+        started = time.time()
         try:
             with open(inp, 'w') as f:
                 for p in placements:
@@ -83,22 +102,28 @@ class UnityEvaluator:
                  '-input', inp, '-output', out],
                 capture_output=True, timeout=self.timeout
             )
-            if proc.returncode == 0 and os.path.exists(out):
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode('utf-8', errors='replace')[:500]
+                result['error'] = f'Unity exited with code {proc.returncode}: {stderr}'
+            elif not os.path.exists(out):
+                result['error'] = 'Unity completed without writing a result file'
+            else:
                 with open(out) as f:
                     data = json.load(f)
-                agg_reward, per_step_rewards = self._parse(data, len(placements), supporters)
-                self.details[episode_id] = {**summarize_stability(data), 'unity_runtime_seconds': round(time.time() - started, 2)}
-                succeeded = True
-            else:
-                stderr = proc.stderr.decode('utf-8', errors='replace')[:500]
-                print(f'[Unity] ep {episode_id}: sim failed (rc={proc.returncode}): {stderr}')
+                result['unity_reward'], result['per_step_rewards'] = self._parse(data, len(placements), supporters)
+                result['stability'] = data
+                result['status'] = 'completed'
         except subprocess.TimeoutExpired:
-            print(f'[Unity] ep {episode_id}: timed out after {self.timeout}s')
+            result['status'] = 'timeout'
+            result['error'] = f'Unity timed out after {self.timeout} seconds'
         except Exception as e:
-            print(f'[Unity] ep {episode_id}: error: {e}')
+            result['error'] = str(e)
 
-        self._result_queue.put((episode_id, per_step_rewards, all_buf_indices))
-        self._log_queue.put((episode_id, agg_reward, succeeded))
+        result['runtime_seconds'] = round(time.time() - started, 2)
+        if result['status'] != 'completed':
+            print(f"[Unity] ep {episode_id}: {result['status']}: {result['error']}")
+        self._result_queue.put(result)
+        self._log_queue.put(result)
 
     # Unity flags a box as tipped past this tilt; settled upright boxes jitter below the dead zone
     TIP_DEGREES = 5.0
@@ -177,8 +202,8 @@ class UnityEvaluator:
         self._inflight_futures = [f for f in self._inflight_futures if not f.done()]
 
     def drain(self):
-        """Collect all finished results without blocking.
-        Returns list of (episode_id, per_step_rewards, all_buf_indices)."""
+        """Collect all finished results without blocking, for patching the replay buffer.
+        Returns the result records built by _run."""
         results = []
         while True:
             try:
@@ -188,7 +213,7 @@ class UnityEvaluator:
         return results
 
     def drain_log(self):
-        """Collect completed (episode_id, unity_reward, succeeded) results.
+        """Collect the same finished result records for logging.
         Independent of drain() — consuming one does not affect the other."""
         results = []
         while True:
@@ -516,6 +541,68 @@ class Agent:
         return True
 
     @staticmethod
+    def _atomic_write(path, write):
+        """Write a file through a temporary name so a crash never leaves a half-written checkpoint file."""
+        fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or '.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                write(f)
+            os.replace(tmp_path, path)
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+
+    def save_checkpoint(self, folder, iteration):
+        """Write everything needed to resume after `iteration`: both networks, the replay buffer, the optimizer and
+        the step counter. The whole buffer is saved because Unity results patch transitions already in it.
+        agent_state.json is written last, so it only ever points at a complete checkpoint."""
+        self.save_memory(os.path.join(folder, 'agent_memory.pkl'))
+        for name, net in (('agent.h5', self.q_net), ('agent_target.h5', self.q_net_target)):
+            tmp_path = os.path.join(folder, 'tmp_' + name)
+            net.save(tmp_path)
+            os.replace(tmp_path, os.path.join(folder, name))
+        self.save_optimizer(os.path.join(folder, 'agent_optimizer.npz'))
+        self._atomic_write(
+            os.path.join(folder, 'agent_state.json'),
+            lambda f: f.write(json.dumps({'iteration': iteration, 'epoch': self.epoch}).encode()))
+
+    def load_checkpoint(self, folder, fallback_state):
+        """Restore a checkpoint written by save_checkpoint and return its state ({'iteration', 'epoch'}).
+        fallback_state supplies any key missing from older saves' agent_state.json (or the whole state if the file
+        is missing). The restored optimizer's learning rate takes precedence over the one the schedule would give."""
+        model_path = os.path.join(folder, 'agent.h5')
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f'Cannot continue: model not found at {model_path}')
+        state = dict(fallback_state)
+        state_path = os.path.join(folder, 'agent_state.json')
+        if os.path.exists(state_path):
+            with open(state_path) as f:
+                state.update(json.load(f))
+        state = {'iteration': int(state['iteration']), 'epoch': int(state['epoch'])}
+
+        target_path = os.path.join(folder, 'agent_target.h5')
+        # Saves made before the target network was checkpointed only have agent.h5
+        if not os.path.exists(target_path):
+            target_path = model_path
+        self.q_net = tf.keras.models.load_model(model_path, compile=False, custom_objects=MODEL_CUSTOM_OBJECTS)
+        self.q_net_target = tf.keras.models.load_model(target_path, compile=False, custom_objects=MODEL_CUSTOM_OBJECTS)
+        self.epoch = state['epoch']
+
+        memory_path = os.path.join(folder, 'agent_memory.pkl')
+        if os.path.exists(memory_path):
+            self.load_memory(memory_path)
+
+        if self.load_optimizer(os.path.join(folder, 'agent_optimizer.npz')):
+            # The schedule reassigns the rate after every step, so rebase it to keep decaying from the restored rate
+            self.learning_rate = float(self.q_optimizer.learning_rate.numpy()) / 0.5 ** (self.epoch / self.lr_drop)
+            lr_source = 'restored from the optimizer file'
+        else:
+            self.q_optimizer.learning_rate.assign(self.lr_scheduler(self.epoch))
+            lr_source = 'calculated from the schedule'
+        print(f'Resuming at step {self.epoch}, lr={float(self.q_optimizer.learning_rate.numpy()):.2e} ({lr_source})')
+        return state
+
+    @staticmethod
     def _resize_map(m, size=(32, 32)):
         """Resize a 2D map to the neural net's expected input size."""
         if m.shape == size:
@@ -727,7 +814,9 @@ class Agent:
         """
         if self.memory is None:
             return
-        for ep_id, per_step_rewards, all_buf_indices in unity_evaluator.drain():
+        for result in unity_evaluator.drain():
+            ep_id, per_step_rewards, all_buf_indices = (
+                result['episode_id'], result['per_step_rewards'], result['all_buf_indices'])
             active_priorities = self.memory.priorities[:self.memory.size]
             patch_priority = float(np.percentile(active_priorities, 90)) if self.memory.size > 0 else 1.0
             patch_priority = max(patch_priority, 1e-6)
@@ -846,12 +935,18 @@ class Agent:
                     print(f'action: {action}')
                     print(f'placement: {actions[action[0]][action[1]][action[2]]}')
 
-                yield actions[action[0]][action[1]][action[2]]
+                placement = actions[action[0]][action[1]][action[2]]
+                yield placement
                 items_packed += 1
 
-                bin_index, (px, py, pz), (pw, ph, pd), _ = actions[action[0]][action[1]][action[2]]
+                bin_index, (px, py, pz), (pw, ph, pd), _ = placement
                 # The padded py drifts 0.5 per layer; physics gets a constant one-v_pad drop instead
                 release_y = self.env.release_height(bin_index, px, pz, pw, pd)
+                placement_record = {
+                    'bin': int(bin_index),
+                    'x': round(float(px), 3), 'y': round(release_y, 3), 'z': round(float(pz), 3),
+                    'w': round(float(pw), 3), 'h': round(float(ph), 3), 'd': round(float(pd), 3),
+                }
                 # Read once per step: visualize may be toggled from the debugger mid-run
                 visualize = self.visualize
                 actual_maps = [p.actual_height_map.copy() for p in self.env.packers] if visualize else None
@@ -860,12 +955,7 @@ class Agent:
 
                 # Track placement for Unity physics eval
                 if unity_evaluator is not None:
-                    s = 1
-                    ep_placements.append({
-                        'bin': int(bin_index),
-                        'x': round(float(px * s), 3), 'y': round(release_y * s, 3), 'z': round(float(pz * s), 3),
-                        'w': round(float(pw * s), 3), 'h': round(float(ph * s), 3), 'd': round(float(pd * s), 3),
-                    })
+                    ep_placements.append(placement_record)
 
                 if train:
                     # Store compact NN inputs instead of full states (~17KB vs ~589KB per transition)
@@ -885,23 +975,11 @@ class Agent:
                     for i, packer in enumerate(self.env.packers):
                         packer.render(conveyor_items=next_items, conveyor_colors=self.env._item_colors).savefig(f'./outputs/bin{ep}/{step}_{i}.jpg')
                         with open(f"./outputs/bin{ep}/placements.jsonl", "a") as f:
-                            placement = actions[action[0]][action[1]][action[2]]
-                            bin_index, (x, y, z), (w, h, d), split = placement
-                            s = 1#getattr(self.env, 'inv_scale', 1.0)
-                            f.write(json.dumps({
-                                "bin": int(bin_index),
-                                "x": round(float(x * s), 3), "y": round(release_y * s, 3), "z": round(float(z * s), 3),
-                                "w": round(float(w * s), 3), "h": round(float(h * s), 3), "d": round(float(d * s), 3)
-                            }) + "\n")
+                            f.write(json.dumps(placement_record) + "\n")
                         with open(f"./outputs/bin{ep}/boxRewards.jsonl", "a") as f:
-                            placement = actions[action[0]][action[1]][action[2]]
-                            bin_index, (x, y, z), (w, h, d), split = placement
-                            s = 1
                             entry = {
                                 "step": step,
-                                "bin": int(bin_index),
-                                "x": round(float(x * s), 3), "y": round(release_y * s, 3), "z": round(float(z * s), 3),
-                                "w": round(float(w * s), 3), "h": round(float(h * s), 3), "d": round(float(d * s), 3),
+                                **placement_record,
                                 "reward": round(float(reward), 4),
                                 "agent": str(exploited),
                             }
@@ -978,12 +1056,14 @@ class HeuristicAgent:
 
         self.heuristic = heuristic
         self.ep_history = []
+        # Per-episode runtime, item-order seed and item-order hash, aligned with ep_history
+        self.ep_meta = []
 
         self.verbose = verbose
         self.visualize = visualize
 
     def select(self, state):
-        # state = (items, h_map, u_maps, actions)
+        # state = (items, h_maps, u_maps, boundary_maps, actions)
 
         items, h_map, u_maps, boundary_maps, actions = state
 #         print(len(indices(actions)))
@@ -991,20 +1071,23 @@ class HeuristicAgent:
 
         return action
 
-    def run(self, max_ep=1, verbose=False, item_seed=None):
+    def run(self, max_ep=1, verbose=False, unity_evaluator=None, ep_offset=0, item_seed=None):
         iters = (i for i, _ in enumerate(iter(bool, True))) if max_ep == -1 else range(max_ep)
 
         for ep in iters:
             if verbose:
                 print(f'ep {ep}:')
 
-            if item_seed is not None:
-                self.env.conveyor.episode_seed = item_seed + ep
+            episode_start = time.time()
+            episode_seed = None if item_seed is None else item_seed + ep
+            if episode_seed is not None:
+                self.env.conveyor.episode_seed = episode_seed
             state = self.env.reset()
             ep_reward = 0
             items_packed = 0
 
             history = []
+            ep_placements = []  # placements accumulated for Unity eval
 
             for step in itertools.count():
                 if verbose:
@@ -1019,31 +1102,53 @@ class HeuristicAgent:
                 if verbose:
                     print(f'action: {action}')
 
+                placement = actions[action[0]][action[1]][action[2]]
+                bin_index, (px, py, pz), (pw, ph, pd), _ = placement
+                # The padded py drifts 0.5 per layer; physics gets a constant one-v_pad drop instead
+                release_y = self.env.release_height(bin_index, px, pz, pw, pd)
+
                 next_state, reward, done = self.env.step(action)
+
+                if unity_evaluator is not None:
+                    ep_placements.append({
+                        'bin': int(bin_index),
+                        'x': round(float(px), 3), 'y': round(release_y, 3), 'z': round(float(pz), 3),
+                        'w': round(float(pw), 3), 'h': round(float(ph), 3), 'd': round(float(pd), 3),
+                    })
 
                 history.append((state, action, next_state, reward, done))
 
                 if verbose:
                     print(f'actions: {actions}')
                     print(f'reward: {reward}, done: {done}')
-                    print(f'placement: {actions[action[0]][action[1]][action[2]]}')
+                    print(f'placement: {placement}')
 
-                yield actions[action[0]][action[1]][action[2]]
+                yield placement
                 items_packed += 1
 
                 ep_reward += reward
 
                 if self.visualize:
-                    next_items_h, _, _, _ = next_state
+                    next_items, _, _, _, _ = next_state
                     for i, packer in enumerate(self.env.packers):
-                        packer.render(conveyor_items=next_items_h).savefig(f'./outputs/{ep}_{step}_{i}.jpg')
+                        packer.render(conveyor_items=next_items).savefig(f'./outputs/{ep}_{step}_{i}.jpg')
 
                 if done:
                     break
 
                 state = next_state
 
+            if unity_evaluator is not None and ep_placements:
+                unity_evaluator.submit(ep_placements, [], ep_offset + ep,
+                                       supporters=list(self.env.placement_supporters))
+                print(f'[Unity] ep {ep_offset + ep}: submitted {len(ep_placements)} placements for physics eval')
+
             self.ep_history.append(([packer.space_utilization() for packer in self.env.used_packers], self.env.used_bins, ep_reward, items_packed))
+            self.ep_meta.append({
+                'runtime_seconds': time.time() - episode_start,
+                'episode_seed': episode_seed,
+                'item_order_hash': getattr(self.env.conveyor, 'order_hash', None),
+            })
 
             yield None
 
