@@ -83,10 +83,10 @@ def parse_args():
                         help='path to PackingSim_Linux.x86_64 for physics eval (default: None).')
     
     parser.add_argument('--unity_level', metavar='', 
-                        type=int, default=2, choices=[0, 1, 2], 
+                        type=int, default=2, choices=[0, 1, 2, 3], 
                         help='0: disable Unity entirely; 1: run Unity only on the final greedy evaluation '
-                             'for stability logging (no reward shaping); 2: run Unity every '
-                             'iteration and use its stability rewards, plus the final evaluation (default: 2).')
+                             'for stability logging (no reward shaping); 2: also run Unity on every training '
+                             'iteration for logging only; 3: like 2, but also use its stability rewards (default: 2).')
     parser.add_argument('--unity_parallel', metavar='', 
                         type=int, default=6, 
                         help='maximum number of Unity sims running concurrently (default: 6).')
@@ -244,7 +244,7 @@ def deeppack3d(method, lookahead, *, n_iterations=100, seed=None, item_seed=None
 
     # Initialize Unity evaluator if exe path provided and not disabled by level 0
     unity_evaluator = None
-    unity_rewards = train and unity_level >= 2
+    unity_rewards = train and unity_level >= 3
     if unity_exe is not None and unity_level > 0:
         unity_evaluator = UnityEvaluator(
             exe_path=unity_exe,
@@ -257,7 +257,9 @@ def deeppack3d(method, lookahead, *, n_iterations=100, seed=None, item_seed=None
         if not train:
             print(f'Unity physics eval enabled (test run, statistics only): {unity_exe}')
         elif unity_rewards:
-            print(f'Unity physics eval enabled (level 2, reward shaping on): {unity_exe}')
+            print(f'Unity physics eval enabled (level 3, every iteration with reward shaping, plus final evaluation): {unity_exe}')
+        elif unity_level >= 2:
+            print(f'Unity physics eval enabled (level 2, every iteration for logging only, plus final evaluation): {unity_exe}')
         else:
             print(f'Unity physics eval enabled (level 1, final evaluation logging only): {unity_exe}')
     elif unity_exe is not None:
@@ -395,8 +397,8 @@ def deeppack3d(method, lookahead, *, n_iterations=100, seed=None, item_seed=None
             start_time = time.time()
             history_start = len(agent.ep_history)
             
-            # Unity only runs during training at level 2, where its stability rewards are used.
-            active_unity = unity_evaluator if unity_rewards else None
+            # Unity runs during training at level 2 (logging only) and level 3 (also reward shaping)
+            active_unity = unity_evaluator if unity_level >= 2 else None
             
             yield from agent.run(100, verbose=verbose > 1, unity_evaluator=active_unity, unity_rewards=unity_rewards, ep_offset=(i - 1) * 100,
                                   item_seed=None if item_seed is None else item_seed + (i - 1) * 100)
@@ -407,7 +409,11 @@ def deeppack3d(method, lookahead, *, n_iterations=100, seed=None, item_seed=None
             if active_unity is not None:
                 print('Waiting for all Unity sims to start...')
                 active_unity.wait_started()
-                agent.apply_unity_results(active_unity)
+                if unity_rewards:
+                    agent.apply_unity_results(active_unity)
+                else:
+                    # Unused reward copies would otherwise pile up in the queue for the whole run
+                    active_unity.drain()
 
             summary = log_block(i, history_start, (i - 1) * 100, active_unity is not None)
 

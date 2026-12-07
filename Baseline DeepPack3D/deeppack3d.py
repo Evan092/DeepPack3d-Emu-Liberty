@@ -76,9 +76,10 @@ def parse_args():
                         help='per-episode Unity timeout in seconds (default: 600).')
 
     parser.add_argument('--unity_level', metavar='',
-                        type=int, default=2, choices=[0, 1, 2],
+                        type=int, default=2, choices=[0, 1, 2, 3],
                         help='0: disable Unity entirely; 1: run Unity only on the final greedy evaluation '
-                             '(training runs without Unity); 2: also run Unity on every training iteration. '
+                             '(training runs without Unity); 2: also run Unity on every training iteration; '
+                             '3: same as 2, accepted for parity with the modified version. '
                              'The baseline never uses Unity for rewards, so this only changes what is logged (default: 2).')
 
     parser.add_argument('--output_dir', metavar='',
@@ -381,7 +382,7 @@ def deeppack3d(method, lookahead, *, n_iterations=100, seed=None, item_seed=None
             timeout=unity_timeout,
         )
         if unity_level >= 2:
-            print(f'Unity physics statistics enabled (level 2, every iteration plus final evaluation): {unity_exe}')
+            print(f'Unity physics statistics enabled (level {unity_level}, every iteration plus final evaluation): {unity_exe}')
         else:
             print(f'Unity physics statistics enabled (level 1, final evaluation only): {unity_exe}')
     elif unity_exe is not None:

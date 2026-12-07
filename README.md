@@ -95,7 +95,7 @@ python deeppack3d.py bl 5 --n_iterations=-1 --data=file --path=./input.txt --ver
     - Default: `False`.
 - `--unity`: Path to the Unity headless evaluation executable (`PackingSim_Linux.x86_64`). 
     - Default: `None`.
-- `--unity_level`: `0` disables Unity, `1` runs Unity only on the final greedy evaluation (training runs without it), `2` also runs it on every training iteration and uses its stability rewards. 
+- `--unity_level`: `0` disables Unity, `1` runs Unity only on the final greedy evaluation (training runs without it), `2` also runs it on every training iteration for logging only, `3` does the same as `2` and also uses its stability rewards for reward shaping. 
     - Default: `2`.
 - `--unity_parallel`: Maximum number of Unity sims running concurrently. At the end of each iteration, training only waits until every sim has started; sims still running finish in the background, and their rewards and log columns are filled in when they land. 
     - Default: `6`.
@@ -115,8 +115,8 @@ and `n_bins`, every row of `training_episodes.xlsx` (including the final
     for evaluation, empty when unseeded) and `item_order_hash`, a hash of the
     episode's full item order. Equal hashes mean two runs saw the same sequence.
 - `runtime_seconds`: wall time of the episode.
-- Unity, only on rows whose episodes Unity ran on (`unity_level` 2 for
-    training iterations, 1 or 2 for the `eval` rows): `unity_succeeded`,
+- Unity, only on rows whose episodes Unity ran on (`unity_level` 2 or 3 for
+    training iterations, 1, 2 or 3 for the `eval` rows): `unity_succeeded`,
     `stability_score`, `tilt_stability_score`, `motion_stability_score`,
     `num_boxes`, `tipped_boxes`, `wobbling_boxes`, `unstable_boxes`,
     `mean_tilt_deg`, `max_tilt_deg`, `max_drift` (largest recent drift of any
