@@ -4,6 +4,7 @@ import os
 import pickle
 import tempfile
 import time
+import zlib
 import numpy as np
 
 import tensorflow as tf
@@ -14,6 +15,16 @@ from tensorflow.keras.initializers import orthogonal
 
 from env import *
 import collections, itertools
+
+
+# Replay transitions hold full Python states (~60 KB each in RAM); stored zlib-compressed they take ~3.5 KB
+def pack_transition(transition):
+    return zlib.compress(pickle.dumps(transition, protocol=pickle.HIGHEST_PROTOCOL), 1)
+
+
+def unpack_transition(packed):
+    return pickle.loads(zlib.decompress(packed))
+
 
 def q_net(k=1):
     weight_decay = 0.0005
@@ -217,6 +228,24 @@ class Agent:
             os.path.join(folder, 'agent_state.json'),
             lambda f: f.write(json.dumps({'iteration': iteration, 'epoch': self.epoch}).encode()))
 
+    def load_memory_chunks(self, folder, last_iteration):
+        """Append the replay chunks saved up to `last_iteration` to self.memory (in iteration order) and return how
+        many files were read. Files of an iteration interrupted after the last completed one are ignored."""
+        chunks = []
+        for path in glob.glob(os.path.join(folder, 'agent_memory', 'iteration_*.pkl')):
+            iteration = int(os.path.basename(path)[len('iteration_'):-len('.pkl')])
+            if iteration <= last_iteration:
+                chunks.append((iteration, path))
+        for _, path in sorted(chunks):
+            with open(path, 'rb') as f:
+                chunk = pickle.load(f)
+            # Chunks saved before compression hold raw transitions; compress them one at a time to bound peak RAM
+            for i, transition in enumerate(chunk):
+                self.memory.append(transition if isinstance(transition, bytes) else pack_transition(transition))
+                chunk[i] = None
+            del chunk
+        return len(chunks)
+
     def load_checkpoint(self, folder):
         """Restore a checkpoint written by save_checkpoint and return its state ({'iteration', 'epoch'}).
         The restored optimizer's learning rate takes precedence over the one the schedule would give."""
@@ -229,17 +258,8 @@ class Agent:
         self.q_net = tf.keras.models.load_model(os.path.join(folder, 'agent.h5'), compile=False)
         self.q_net_target = tf.keras.models.load_model(os.path.join(folder, 'agent_target.h5'), compile=False)
         self.epoch = int(state['epoch'])
-
-        # Files of an iteration that was interrupted after the last completed one are ignored
-        chunks = []
-        for path in glob.glob(os.path.join(folder, 'agent_memory', 'iteration_*.pkl')):
-            iteration = int(os.path.basename(path)[len('iteration_'):-len('.pkl')])
-            if iteration <= state['iteration']:
-                chunks.append((iteration, path))
-        for _, path in sorted(chunks):
-            with open(path, 'rb') as f:
-                self.memory.extend(pickle.load(f))
-        print(f'Loaded {len(self.memory)} transitions from {len(chunks)} files in {folder}')
+        n_files = self.load_memory_chunks(folder, state['iteration'])
+        print(f'Loaded {len(self.memory)} transitions from {n_files} files in {folder}')
 
         optimizer_path = os.path.join(folder, 'agent_optimizer.npz')
         loaded = False
@@ -382,12 +402,13 @@ class Agent:
                 
             loss = None
             if train:
-                self.memory.extend(history)
+                packed = [pack_transition(transition) for transition in history]
+                self.memory.extend(packed)
                 if self.new_transitions is not None:
-                    self.new_transitions.extend(history)
+                    self.new_transitions.extend(packed)
                 if len(self.memory) > 1000:
                     print('update model')
-                    history = [self.memory[i] for i in np.random.choice(len(self.memory), 128)]
+                    history = [unpack_transition(self.memory[i]) for i in np.random.choice(len(self.memory), 128)]
                     loss = self.train(history)
 
             if unity_evaluator is not None and ep_placements:

@@ -171,6 +171,29 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(placement_map.shape, (50, 60))
         self.assertEqual(Agent._resize_map(placement_map).shape, (32, 32))
 
+    def test_memory_chunks_load_old_and_compressed_formats(self):
+        import collections
+        import pickle
+        from agent import pack_transition, unpack_transition
+
+        old = [([[1, 2, 3]], np.ones((1, 4)), Cuboid(0, 0, 0, 1, 2, 3), 0.5, False)]
+        new = [([[4, 5, 6]], np.zeros((1, 4)), None, 1.0, True)]
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
+            os.makedirs(os.path.join(directory, 'agent_memory'))
+            for iteration, chunk in ((9, old), (19, [pack_transition(t) for t in new]), (29, new)):
+                with open(os.path.join(directory, 'agent_memory', f'iteration_{iteration:04d}.pkl'), 'wb') as f:
+                    pickle.dump(chunk, f)
+            agent = SimpleNamespace(memory=collections.deque(maxlen=10))
+
+            n_files = Agent.load_memory_chunks(agent, directory, 19)
+
+        self.assertEqual(n_files, 2)
+        self.assertTrue(all(isinstance(t, bytes) for t in agent.memory))
+        loaded = [unpack_transition(t) for t in agent.memory]
+        self.assertEqual(loaded[0][0], [[1, 2, 3]])
+        self.assertEqual(loaded[0][2].depth, 3)
+        np.testing.assert_array_equal(loaded[1][1], np.zeros((1, 4)))
+
 
 class UnityTests(unittest.TestCase):
     def test_evaluator_writes_placements_and_loads_raw_result(self):
