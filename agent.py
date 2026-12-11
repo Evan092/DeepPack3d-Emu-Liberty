@@ -55,6 +55,8 @@ class UnityEvaluator:
         reward_scale:  magnitude of unity reward (matched to existing terminal reward scale)
         placements_dir: directory for per-episode input/output files (avoids conflicts)
         """
+        if not os.access(exe_path, os.X_OK):
+            raise FileNotFoundError(f'Unity executable not found or not executable: {exe_path}')
         self.exe_path = exe_path
         self.timeout = timeout
         self.reward_scale = reward_scale

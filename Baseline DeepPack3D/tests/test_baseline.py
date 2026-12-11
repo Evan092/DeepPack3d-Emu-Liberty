@@ -188,7 +188,8 @@ class UnityTests(unittest.TestCase):
                     }, file)
                 return process
 
-            with mock.patch('unity_evaluator.subprocess.run', side_effect=fake_run) as run:
+            with mock.patch('unity_evaluator.subprocess.run', side_effect=fake_run) as run, \
+                    mock.patch('unity_evaluator.os.access', return_value=True):
                 evaluator = UnityEvaluator(
                     '/fake/unity', directory, max_parallel=1, timeout=7)
                 evaluator.submit([{
@@ -210,6 +211,11 @@ class UnityTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertIn('-headlessEval', command)
             self.assertEqual(run.call_args.kwargs['timeout'], 7)
+
+    def test_evaluator_rejects_missing_executable(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(__file__)) as directory:
+            with self.assertRaises(FileNotFoundError):
+                UnityEvaluator(os.path.join(directory, 'missing.x86_64'), directory)
 
     def test_summary_uses_raw_final_step_statistics(self):
         agent = SimpleNamespace(

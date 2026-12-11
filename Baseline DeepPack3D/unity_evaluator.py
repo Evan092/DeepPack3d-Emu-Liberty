@@ -28,6 +28,8 @@ def summarize_stability(data):
 class UnityEvaluator:
     def __init__(self, exe_path, placements_dir, max_parallel=1, timeout=600):
         self.exe_path = os.path.abspath(exe_path)
+        if not os.access(self.exe_path, os.X_OK):
+            raise FileNotFoundError(f'Unity executable not found or not executable: {self.exe_path}')
         self.placements_dir = os.path.abspath(placements_dir)
         self.timeout = timeout
         os.makedirs(self.placements_dir, exist_ok=True)
